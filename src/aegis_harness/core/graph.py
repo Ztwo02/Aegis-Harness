@@ -195,6 +195,8 @@ class Harness:
             for item in result.observations
             if self.registry.kind(item.call.name) == ToolKind.DRY_RUN
         ]
+        if not receipts:
+            raise ValueError("submit_plan requires at least one successful dry run")
         summaries = [receipt.summary for receipt in receipts]
         steps = tuple(
             PlanStep(step_index=i, **r.model_dump(exclude={"summary"}))
@@ -309,6 +311,19 @@ class Harness:
         snapshot = await asyncio.to_thread(self._graph.get_state, self._config(session_id))
         return cast(RunState, snapshot.values)
 
+    async def _drive(self, session_id: str, update: RunState | Command[Any]) -> RunState:
+        worker = asyncio.create_task(
+            asyncio.to_thread(self._graph.invoke, update, self._config(session_id))
+        )
+        try:
+            await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # A cancelled caller cannot stop a running SQLite worker. Keep its
+            # checkpointer and session lock alive until the next durable boundary.
+            await worker
+            raise
+        return await self.state(session_id)
+
     async def start(self, task: TaskSpec) -> RunState:
         async with self._lock:
             if await self.state(task.session_id):
@@ -317,8 +332,7 @@ class Harness:
                 "task": task.model_dump(mode="json"),
                 "status": RunStatus.RUNNING.value,
             }
-            await asyncio.to_thread(self._graph.invoke, initial, self._config(task.session_id))
-            return await self.state(task.session_id)
+            return await self._drive(task.session_id, initial)
 
     async def resume(self, session_id: str, decision: ApprovalToken | RevisionRequest) -> RunState:
         async with self._lock:
@@ -326,10 +340,7 @@ class Harness:
             snapshot = await asyncio.to_thread(self._graph.get_state, config)
             if snapshot.next != (Phase.AWAIT_APPROVAL.value,) or not snapshot.interrupts:
                 raise ValueError("session is not waiting for approval")
-            await asyncio.to_thread(
-                self._graph.invoke, Command(resume=decision.model_dump(mode="json")), config
-            )
-            return await self.state(session_id)
+            return await self._drive(session_id, Command(resume=decision.model_dump(mode="json")))
 
 
 @asynccontextmanager
