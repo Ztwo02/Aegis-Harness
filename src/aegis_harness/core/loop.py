@@ -2,12 +2,21 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any, Literal, Protocol
 
 from pydantic import Field, JsonValue
 
+from aegis_harness.context.budget import ContextBudget, WireMessage, message_tokens, tokens
+from aegis_harness.context.compactor import (
+    DeterministicExtractor,
+    Summarizer,
+    prefix,
+    transform_context,
+)
+from aegis_harness.context.memory import MemorySnapshot
 from aegis_harness.reliability.injection_guard import envelope, inspect_external
 from aegis_harness.tools.registry import ToolContext, ToolRegistry
 
@@ -84,17 +93,6 @@ def convert_to_llm(history: Sequence[Message]) -> list[dict[str, Any]]:
     return messages
 
 
-def transform_context(
-    history: Sequence[Message], schemas: Sequence[dict[str, Any]], remaining: int
-) -> tuple[list[dict[str, Any]], int]:
-    messages = convert_to_llm(history)
-    # UTF-8 byte length is a conservative local bound for byte-based tokenizers.
-    cost = len(canonical_json([messages, schemas]).encode("utf-8"))
-    if cost > remaining:
-        raise LoopStopped("token budget exhausted")
-    return messages, remaining - cost
-
-
 @dataclass(frozen=True)
 class Observation:
     call: ToolCall
@@ -106,52 +104,88 @@ class Observation:
 class LoopResult:
     text: str
     observations: list[Observation]
+    history: list[WireMessage]
 
 
 class MicroLoop:
     def __init__(
-        self, model: StreamingModel, registry: ToolRegistry, events: EventBus, limits: LoopLimits
+        self,
+        model: StreamingModel,
+        registry: ToolRegistry,
+        events: EventBus,
+        limits: LoopLimits,
+        *,
+        budget: ContextBudget | None = None,
+        summarizer: Summarizer | None = None,
     ) -> None:
         self.model = model
         self.registry = registry
         self.events = events
         self.limits = limits
+        self.budget = budget or ContextBudget()
+        self.summarizer = summarizer or DeterministicExtractor()
 
     async def run(
-        self, context: ToolContext, prompt: str, *, terminal_tool: str | None = None
+        self,
+        context: ToolContext,
+        prompt: str,
+        *,
+        terminal_tool: str | None = None,
+        snapshot: MemorySnapshot | None = None,
+        previous: Sequence[WireMessage] = (),
     ) -> LoopResult:
         try:
             async with asyncio.timeout(self.limits.timeout_seconds):
-                return await self._run(context, prompt, terminal_tool)
+                return await self._run(
+                    context, prompt, terminal_tool, snapshot or MemorySnapshot(), previous
+                )
         except (LoopStopped, TimeoutError) as exc:
             reason = str(exc) or "deadline exceeded"
             await self.events.emit(context.session_id, context.phase, "loop.stopped", reason=reason)
             raise LoopStopped(reason) from exc
 
     async def _run(
-        self, context: ToolContext, prompt: str, terminal_tool: str | None
+        self,
+        context: ToolContext,
+        prompt: str,
+        terminal_tool: str | None,
+        snapshot: MemorySnapshot,
+        previous: Sequence[WireMessage],
     ) -> LoopResult:
         session, phase = context.session_id, context.phase
-        history = [
-            Message("system", f"Phase {phase.value}. Use only the supplied tools."),
-            Message("user", prompt),
-        ]
+        static = prefix(snapshot)
+        history = [*previous, {"role": "user", "name": phase.value.lower(), "content": prompt}]
         schemas = self.registry.schemas(phase)
         observations: list[Observation] = []
         detector = LoopDetector(self.limits.repeat_threshold)
         remaining = self.limits.max_tokens
         deadline = monotonic() + self.limits.timeout_seconds
         for turn in range(1, self.limits.max_turns + 1):
-            messages, remaining = transform_context(history, schemas, remaining)
+            history, before, cost, compressed = await transform_context(
+                history, static, schemas, self.budget, self.summarizer
+            )
+            if compressed:
+                await self.events.emit(
+                    session,
+                    phase,
+                    "context.compacted",
+                    before=before,
+                    after=message_tokens(history),
+                    usable=self.budget.usable_input(self.budget.static_cost(static, schemas)),
+                )
+            remaining -= cost
+            if remaining < 0:
+                raise LoopStopped("token budget exhausted")
+            messages = deepcopy([*static, *history])
             await self.events.emit(session, phase, "turn.start", turn=turn)
             parts: list[str] = []
             calls: list[ToolCall] = []
-            async for delta in self.model.stream(phase, messages, schemas):
+            async for delta in self.model.stream(phase, messages, deepcopy(schemas)):
                 if monotonic() >= deadline:
                     raise LoopStopped("deadline exceeded")
-                remaining -= len(delta.text.encode("utf-8"))
+                remaining -= tokens(delta.text)
                 if delta.call is not None:
-                    remaining -= len(canonical_json(delta.call.model_dump()).encode("utf-8"))
+                    remaining -= tokens(canonical_json(delta.call.model_dump()))
                     calls.append(delta.call)
                     if len(observations) + len(calls) > self.limits.max_tool_calls:
                         raise LoopStopped("tool call budget exhausted")
@@ -165,12 +199,13 @@ class MicroLoop:
             if not calls:
                 if not reply.strip():
                     raise LoopStopped("empty model response")
-                return LoopResult(reply, observations)
+                history.append({"role": "assistant", "content": reply})
+                return LoopResult(reply, observations, history)
             if len({call.id for call in calls}) != len(calls):
                 raise LoopStopped("duplicate tool call ID in turn")
             if any(call.name == terminal_tool for call in calls[:-1]):
                 raise LoopStopped("terminal tool must be last")
-            history.append(Message("assistant", reply, tuple(calls)))
+            history.extend(convert_to_llm([Message("assistant", reply, tuple(calls))]))
             for call in calls:
                 detector.observe(call)
                 await self.events.emit(session, phase, "tool.start", tool=call.name)
@@ -178,8 +213,10 @@ class MicroLoop:
                 inspect_external(call.name, result)
                 visible = envelope(call.name, await self.registry.artifacts.ingest(session, result))
                 observations.append(Observation(call, result, visible))
-                history.append(Message("tool", canonical_json(visible), call_id=call.id))
+                history.extend(
+                    convert_to_llm([Message("tool", canonical_json(visible), call_id=call.id)])
+                )
                 await self.events.emit(session, phase, "tool.end", tool=call.name)
                 if call.name == terminal_tool:
-                    return LoopResult(reply, observations)
+                    return LoopResult(reply, observations, history)
         raise LoopStopped("turn budget exhausted")

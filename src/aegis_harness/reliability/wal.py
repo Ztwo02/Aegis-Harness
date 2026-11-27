@@ -11,7 +11,8 @@ from typing import Literal, cast
 import aiosqlite
 from pydantic import JsonValue
 
-from aegis_harness.core.types import canonical_json
+from aegis_harness.core.events import EventBus
+from aegis_harness.core.types import Phase, canonical_json, digest
 
 from .plan_hash import StepIdentity
 
@@ -50,10 +51,33 @@ async def connection(path: Path) -> AsyncIterator[aiosqlite.Connection]:
 
 
 class WriteAheadLog:
-    def __init__(self, path: Path, *, hook: CrashHook | None = None) -> None:
+    def __init__(
+        self, path: Path, *, hook: CrashHook | None = None, events: EventBus | None = None
+    ) -> None:
         self.path = path
         self._guard = path.with_name(path.stem + ".lock.db")
         self._hook = hook or (lambda point: None)
+        self.events = events
+
+    async def _emit(self, step: StepIdentity, name: str, **details: JsonValue) -> None:
+        if self.events is not None:
+            await self.events.emit(
+                step.thread_id,
+                Phase.COMMIT_EXECUTION,
+                name,
+                step_index=step.index,
+                idempotency_key=step.key,
+                **details,
+            )
+
+    @asynccontextmanager
+    async def session_guard(self, thread_id: str) -> AsyncIterator[None]:
+        # Serialize checkpoint decisions for the same thread across CLI processes.
+        # Distinct threads retain independent investigation and approval lifecycles.
+        path = self.path.with_name(f"{self.path.stem}.{digest(thread_id)}.lock.db")
+        async with connection(path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            yield
 
     async def execute(
         self,
@@ -94,29 +118,36 @@ class WriteAheadLog:
                 await db.commit()
                 if row is not None:
                     if row[0] == "COMMITTED":
+                        await self._emit(step, "wal.cached")
                         return cast(JsonValue, json.loads(row[1]))
                     if reconcile is None:
+                        await self._emit(step, "wal.reconcile", outcome=Outcome.UNKNOWN.value)
                         raise NeedsReconciliation("PENDING write has no reconciliation hook")
                     observed = await reconcile()
+                    await self._emit(step, "wal.reconcile", outcome=observed.outcome.value)
                     if observed.outcome == Outcome.APPLIED:
-                        return await self._commit(db, key, observed.result)
+                        return await self._commit(db, step, observed.result)
                     if observed.outcome != Outcome.NOT_APPLIED:
                         raise NeedsReconciliation("read-only reconciliation was inconclusive")
                     await db.execute(
                         "UPDATE wal_entries SET attempts=attempts+1 WHERE idempotency_key=?", (key,)
                     )
                 self._hook("post_pending_pre_exec")
+                await self._emit(step, "wal.pending", retry=row is not None)
                 result = await dispatch()
                 self._hook("post_exec_pre_commit")
-                return await self._commit(db, key, result)
+                return await self._commit(db, step, result)
 
-    async def _commit(self, db: aiosqlite.Connection, key: str, result: JsonValue) -> JsonValue:
+    async def _commit(
+        self, db: aiosqlite.Connection, step: StepIdentity, result: JsonValue
+    ) -> JsonValue:
         await db.execute("BEGIN IMMEDIATE")
         await db.execute(
             """UPDATE wal_entries SET status='COMMITTED', result_json=?
                             WHERE idempotency_key=? AND status='PENDING'""",
-            (canonical_json(result), key),
+            (canonical_json(result), step.key),
         )
         await db.commit()
         self._hook("post_commit_pre_checkpoint")
+        await self._emit(step, "wal.committed")
         return result

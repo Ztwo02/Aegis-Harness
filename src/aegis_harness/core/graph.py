@@ -13,12 +13,15 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import JsonValue
 
+from aegis_harness.context.budget import ContextBudget, WireMessage
+from aegis_harness.context.compactor import Summarizer
+from aegis_harness.context.memory import Fact, MemorySnapshot, MemoryStore
 from aegis_harness.reliability.plan_hash import approved_plan, bind_step
 from aegis_harness.reliability.wal import CrashHook, WriteAheadLog
 from aegis_harness.tools.registry import ToolContext, ToolDenied, ToolKind, ToolRegistry
 
 from .events import EventBus
-from .loop import LoopLimits, MicroLoop, StreamingModel
+from .loop import LoopLimits, LoopResult, MicroLoop, StreamingModel
 from .types import (
     ApprovalToken,
     DryRunReceipt,
@@ -46,6 +49,8 @@ class RunState(TypedDict, total=False):
     health: JsonValue
     reason: str
     audit: list[dict[str, str]]
+    memory_snapshot: dict[str, Any]
+    history: list[WireMessage]
 
 
 def _context(state: RunState, phase: Phase) -> ToolContext:
@@ -79,11 +84,15 @@ class Harness:
         events: EventBus,
         limits: LoopLimits,
         wal: WriteAheadLog,
+        memory: MemoryStore,
+        budget: ContextBudget | None,
+        summarizer: Summarizer | None,
     ) -> None:
         self.registry = registry
         self.events = events
         self.wal = wal
-        self.loop = MicroLoop(model, registry, events, limits)
+        self.memory = memory
+        self.loop = MicroLoop(model, registry, events, limits, budget=budget, summarizer=summarizer)
         self._owner = asyncio.get_running_loop()
         self._lock = asyncio.Lock()
         graph = StateGraph(RunState)
@@ -174,6 +183,18 @@ class Harness:
             ],
         }
 
+    async def _run_loop(
+        self, state: RunState, phase: Phase, prompt: str, terminal_tool: str | None = None
+    ) -> LoopResult:
+        snapshot = MemorySnapshot.model_validate(state.get("memory_snapshot", {}))
+        return await self.loop.run(
+            _context(state, phase),
+            prompt,
+            terminal_tool=terminal_tool,
+            snapshot=snapshot,
+            previous=state.get("history", []),
+        )
+
     async def _investigate(self, state: RunState) -> RunState:
         prompt = canonical_json(
             {
@@ -181,11 +202,12 @@ class Harness:
                 "revision_feedback": state.get("feedback", ""),
             }
         )
-        result = await self.loop.run(_context(state, Phase.INVESTIGATE), prompt)
+        result = await self._run_loop(state, Phase.INVESTIGATE, prompt)
         evidence = [
             {"tool": item.call.name, "result": item.visible} for item in result.observations
         ]
         return {
+            "history": result.history,
             "findings": canonical_json(
                 {
                     "task": state["task"]["objective"],
@@ -199,7 +221,7 @@ class Harness:
 
     async def _propose(self, state: RunState) -> RunState:
         context = _context(state, Phase.PROPOSE_DRY_RUN)
-        result = await self.loop.run(context, state["findings"], terminal_tool="submit_plan")
+        result = await self._run_loop(state, context.phase, state["findings"], "submit_plan")
         if not result.observations or result.observations[-1].call.name != "submit_plan":
             raise ValueError("proposal must end with submit_plan")
         receipts = [
@@ -227,6 +249,7 @@ class Harness:
         )
         return {
             "plan": plan.model_dump(mode="json"),
+            "history": result.history,
             "plan_hash": plan.plan_hash,
             "summaries": summaries,
             "approval": None,
@@ -305,8 +328,8 @@ class Harness:
 
     async def _verify(self, state: RunState) -> RunState:
         context = _context(state, Phase.VERIFY)
-        result = await self.loop.run(
-            context, canonical_json(state["results"]), terminal_tool="run_health_check"
+        result = await self._run_loop(
+            state, context.phase, canonical_json(state["results"]), "run_health_check"
         )
         if not result.observations or result.observations[-1].call.name != "run_health_check":
             raise ValueError("verification requires run_health_check")
@@ -316,9 +339,15 @@ class Harness:
                 state, context.phase, RunStatus.NEEDS_RECONCILIATION, "business invariant failed"
             )
             failure["health"] = health
+            failure["history"] = result.history
             return failure
+        await asyncio.to_thread(
+            self.memory.remember,
+            context.target_db_fingerprint,
+            Fact(key="last_verified_session", value=context.session_id[:512]),
+        )
         await self.events.emit(context.session_id, context.phase, "run.done")
-        return {"health": health, "status": RunStatus.DONE.value}
+        return {"health": health, "history": result.history, "status": RunStatus.DONE.value}
 
     @staticmethod
     def _config(session_id: str) -> RunnableConfig:
@@ -344,17 +373,20 @@ class Harness:
         return await self.state(session_id)
 
     async def start(self, task: TaskSpec) -> RunState:
-        async with self._lock:
+        async with self._lock, self.wal.session_guard(task.session_id):
             if await self.state(task.session_id):
                 raise ValueError("session already exists")
             initial: RunState = {
                 "task": task.model_dump(mode="json"),
+                "memory_snapshot": (
+                    await asyncio.to_thread(self.memory.snapshot, task.target_db_fingerprint)
+                ).model_dump(mode="json"),
                 "status": RunStatus.RUNNING.value,
             }
             return await self._drive(task.session_id, initial)
 
     async def resume(self, session_id: str, decision: ApprovalToken | RevisionRequest) -> RunState:
-        async with self._lock:
+        async with self._lock, self.wal.session_guard(session_id):
             config = self._config(session_id)
             snapshot = await asyncio.to_thread(self._graph.get_state, config)
             if snapshot.next != (Phase.AWAIT_APPROVAL.value,) or not snapshot.interrupts:
@@ -362,7 +394,7 @@ class Harness:
             return await self._drive(session_id, Command(resume=decision.model_dump(mode="json")))
 
     async def recover(self, session_id: str) -> RunState:
-        async with self._lock:
+        async with self._lock, self.wal.session_guard(session_id):
             snapshot = await asyncio.to_thread(self._graph.get_state, self._config(session_id))
             if not snapshot.next and snapshot.values:
                 return cast(RunState, snapshot.values)
@@ -383,9 +415,25 @@ async def open_harness(
     events: EventBus | None = None,
     limits: LoopLimits | None = None,
     crash_hook: CrashHook | None = None,
+    budget: ContextBudget | None = None,
+    summarizer: Summarizer | None = None,
 ) -> AsyncIterator[Harness]:
     with SqliteSaver.from_conn_string(str(checkpoint_db)) as saver:
         saver.conn.execute("PRAGMA busy_timeout=10000")
         saver.conn.execute("PRAGMA synchronous=FULL")
-        wal = WriteAheadLog(checkpoint_db.with_suffix(".executions.db"), hook=crash_hook)
-        yield Harness(saver, model, registry, events or EventBus(), limits or LoopLimits(), wal)
+        bus = events or EventBus()
+        wal = WriteAheadLog(
+            checkpoint_db.with_suffix(".executions.db"), hook=crash_hook, events=bus
+        )
+        memory = await asyncio.to_thread(MemoryStore, checkpoint_db.with_suffix(".memory.db"))
+        yield Harness(
+            saver,
+            model,
+            registry,
+            bus,
+            limits or LoopLimits(),
+            wal,
+            memory,
+            budget,
+            summarizer,
+        )

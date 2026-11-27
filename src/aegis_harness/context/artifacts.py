@@ -12,7 +12,7 @@ from aegis_harness.core.types import Contract, Digest, canonical_json, digest
 
 class ReadArtifact(Contract):
     artifact_ref_id: Digest
-    offset: int = Field(default=0, ge=0)
+    offset: int = Field(default=0, ge=0, le=2**63 - 2)
     limit: int = Field(default=128, ge=1, le=200)
 
 
@@ -42,10 +42,17 @@ class ArtifactStore:
         uri = f"{self.path.resolve().as_uri()}?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=10)) as db:
             row = db.execute(
-                "SELECT substr(body, ?, ?), length(body) FROM artifacts WHERE session_id=? AND ref=?",
+                """SELECT substr(body, ?, ?), length(body),
+                          CASE WHEN instr(body, char(0)) > 0 THEN body END
+                   FROM artifacts WHERE session_id=? AND ref=?""",
                 (page.offset + 1, page.limit, session, page.artifact_ref_id),
             ).fetchone()
         if row is None:
             raise ValueError("unknown artifact in this session")
-        end = page.offset + len(row[0])
-        return {"text": row[0], "next_offset": end if end < row[1] else None}
+        text, size, nul_text = row
+        # SQLite text length/substr stop at NUL. Preserve character offsets for these records too.
+        if nul_text is not None:
+            size = len(nul_text)
+            text = nul_text[page.offset : page.offset + page.limit]
+        end = page.offset + len(text)
+        return {"text": text, "next_offset": end if end < size else None}

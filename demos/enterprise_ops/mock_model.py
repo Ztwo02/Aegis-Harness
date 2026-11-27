@@ -12,7 +12,10 @@ class InventoryMock:
     async def stream(
         self, phase: Phase, messages: Sequence[dict[str, Any]], tools: Sequence[dict[str, Any]]
     ) -> AsyncIterator[ModelDelta]:
-        observed = [message for message in messages if message["role"] == "tool"]
+        request = max(
+            i for i, message in enumerate(messages) if message.get("name") == phase.value.lower()
+        )
+        observed = [message for message in messages[request + 1 :] if message["role"] == "tool"]
         if phase == Phase.INVESTIGATE:
             if not observed:
                 yield ModelDelta(call=ToolCall(id="schema", name="inspect_schema", args={}))
@@ -33,7 +36,7 @@ class InventoryMock:
             if observed:
                 yield ModelDelta(call=ToolCall(id="submit", name="submit_plan", args={}))
                 return
-            findings = json.loads(next(m["content"] for m in messages if m["role"] == "user"))
+            findings = json.loads(messages[request]["content"])
             table = next(
                 o["result"]["data"]
                 for o in findings["observations"]

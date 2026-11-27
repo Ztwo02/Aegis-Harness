@@ -96,7 +96,11 @@ def run_round(directory, point, method):
     assert business(directory) == ({"SKU-100": 0, "SKU-200": 12}, 1, 1)
     [(status, attempts, result, plan_hash)] = journal(directory)
     assert status == "COMMITTED" and attempts == (2 if point == "post_pending_pre_exec" else 1)
-    assert json.loads(result) == recovery["results"][0] and plan_hash == recovery["hash"]
+    receipt = {"sku": "SKU-100", "before": -3, "after": 0, "rows_affected": 1}
+    assert json.loads(result) == recovery["results"][0] == receipt and plan_hash == recovery["hash"]
+    with closing(sqlite3.connect(directory / "business.db")) as db:
+        [ledger] = db.execute("SELECT result_json FROM idempotency_ledger").fetchone()
+        assert json.loads(ledger) == receipt
     calls = (directory / "calls").read_text(encoding="ascii").splitlines()
     assert calls.count("commit") == 1
     assert calls.count("reconcile") == int(

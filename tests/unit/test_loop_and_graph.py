@@ -105,7 +105,7 @@ async def test_loop_appends_stream_and_tool_messages(registry, context):
         (LoopLimits(max_turns=1), [call()], 0, "turn budget"),
         (LoopLimits(max_tool_calls=1), [call(), call(call_id="r2")], 0, "tool call budget"),
         (LoopLimits(max_tokens=1), [call()], 0, "token budget"),
-        (LoopLimits(max_tokens=4000), [ModelDelta(text="x" * 5000)], 0, "token budget"),
+        (LoopLimits(max_tokens=4000), [ModelDelta(text="库存低 " * 5000)], 0, "token budget"),
         (LoopLimits(timeout_seconds=0.03), [call()], 2, "deadline"),
     ],
 )
@@ -231,6 +231,7 @@ async def test_full_graph_persists_approval_then_commits_and_verifies(incident):
                 await second.resume(task.session_id, approval(waiting["plan_hash"]))
     seen = [events.get_nowait() for _ in range(events.qsize())]
     assert [e.phase for e in seen if e.name == "phase.enter"] == list(Phase)
+    assert [e.name for e in seen if e.name.startswith("wal.")] == ["wal.pending", "wal.committed"]
 
     # A repeated business dispatch with the same key returns the original receipt.
     with connect(database) as db:

@@ -1,6 +1,8 @@
 """Thirty independent denials at the real graph boundary, including database-sourced notes."""
 
 import copy
+import hashlib
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -149,6 +151,17 @@ def test_canonical_unicode_and_dispatch_binding():
     )
     raw = plan.model_dump(mode="json")
     raw["steps"][0]["args"] = dict(reversed(raw["steps"][0]["args"].items()))
+
+    def reference_hash(value):
+        encoded = json.dumps(
+            value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode()
+        return hashlib.sha256(encoded).hexdigest()
+
+    assert plan.plan_hash == reference_hash(raw)
+    identity = bind_step(plan, plan.plan_hash, 0, step)
+    expected_key = f"thread:{plan.plan_hash}:0:fixture:{reference_hash(step.args)}".encode()
+    assert identity.key == hashlib.sha256(expected_key).hexdigest()
     token = ApprovalToken(
         plan_hash=plan.plan_hash,
         approver="review",

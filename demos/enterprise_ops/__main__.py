@@ -22,7 +22,7 @@ async def run(
     database = workdir / "enterprise.db"
     checkpoint = workdir / "checkpoints.db"
     if (approve is not None or recover) and not (database.is_file() and checkpoint.is_file()):
-        raise ValueError("no saved demo to approve in this directory")
+        raise ValueError("no saved demo in this directory")
     await asyncio.to_thread(workdir.mkdir, parents=True, exist_ok=True)
     async with open_harness(checkpoint, InventoryMock(), build_registry(database)) as harness:
         if recover:
@@ -43,7 +43,11 @@ async def run(
                     target_db_fingerprint=await asyncio.to_thread(seed_database, database),
                 )
                 state = await harness.start(task)
-    report = {key: value for key, value in state.items() if key not in ("findings", "task")}
+    report = {
+        key: value
+        for key, value in state.items()
+        if key not in ("findings", "task", "history", "memory_snapshot")
+    }
     print(json.dumps({"session_id": session, **report}, ensure_ascii=False, indent=2))
     return 0 if state["status"] in (RunStatus.AWAITING_APPROVAL, RunStatus.DONE) else 1
 
