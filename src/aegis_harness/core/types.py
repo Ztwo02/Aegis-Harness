@@ -25,6 +25,10 @@ class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
 
+class ToolDenied(ValueError):
+    """A phase, integrity or data-boundary check denied the operation."""
+
+
 class Phase(StrEnum):
     INVESTIGATE = "INVESTIGATE"
     PROPOSE_DRY_RUN = "PROPOSE_DRY_RUN"

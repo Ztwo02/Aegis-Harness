@@ -27,7 +27,7 @@ class InventoryMock:
                     )
                 )
             else:
-                count = len(json.loads(observed[-1]["content"])["rows"])
+                count = len(json.loads(observed[-1]["content"])["data"]["rows"])
                 yield ModelDelta(text=f"Found {count} negative inventory row(s).")
         elif phase == Phase.PROPOSE_DRY_RUN:
             if observed:
@@ -35,7 +35,9 @@ class InventoryMock:
                 return
             findings = json.loads(next(m["content"] for m in messages if m["role"] == "user"))
             table = next(
-                o["result"] for o in findings["observations"] if o["tool"] == "run_readonly_sql"
+                o["result"]["data"]
+                for o in findings["observations"]
+                if o["tool"] == "run_readonly_sql"
             )
             for i, row in enumerate(table["rows"]):
                 yield ModelDelta(

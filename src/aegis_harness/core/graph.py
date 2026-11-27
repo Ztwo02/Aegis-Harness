@@ -1,10 +1,8 @@
 """Five LangGraph phases with a durable human approval boundary."""
 
 import asyncio
-import hashlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any, TypedDict, cast
@@ -13,8 +11,10 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue
 
+from aegis_harness.reliability.plan_hash import approved_plan, bind_step
+from aegis_harness.reliability.wal import CrashHook, WriteAheadLog
 from aegis_harness.tools.registry import ToolContext, ToolDenied, ToolKind, ToolRegistry
 
 from .events import EventBus
@@ -53,23 +53,15 @@ def _context(state: RunState, phase: Phase) -> ToolContext:
     return ToolContext(task.session_id, phase, task.target_db_fingerprint)
 
 
-def _approved_plan(state: RunState, token: ApprovalToken) -> ExecutionPlan:
-    if token.expires_at <= datetime.now(UTC):
-        raise ToolDenied("approval expired")
-    if token.plan_hash != digest(state.get("plan")) or state.get("plan_hash") != token.plan_hash:
-        raise ToolDenied("approval does not match the checkpointed plan hash")
-    try:
-        plan = ExecutionPlan.model_validate(state.get("plan"))
-        task = TaskSpec.model_validate(state.get("task"))
-    except ValidationError as exc:
-        raise ToolDenied("invalid approved plan or task") from exc
-    if (
-        plan.session_id != task.session_id
-        or plan.target_db_fingerprint != task.target_db_fingerprint
-        or plan.dry_run_summary_hash != digest(state.get("summaries"))
-    ):
-        raise ToolDenied("approval does not match the checkpointed plan or target")
-    return plan
+def _approved_plan(state: RunState, approval: object, thread_id: str) -> ExecutionPlan:
+    return approved_plan(
+        state.get("plan"),
+        state.get("plan_hash"),
+        approval,
+        state.get("task"),
+        state.get("summaries"),
+        thread_id,
+    )
 
 
 def _after_approval(state: RunState) -> str:
@@ -86,9 +78,11 @@ class Harness:
         registry: ToolRegistry,
         events: EventBus,
         limits: LoopLimits,
+        wal: WriteAheadLog,
     ) -> None:
         self.registry = registry
         self.events = events
+        self.wal = wal
         self.loop = MicroLoop(model, registry, events, limits)
         self._owner = asyncio.get_running_loop()
         self._lock = asyncio.Lock()
@@ -125,21 +119,34 @@ class Harness:
         self._graph = graph.compile(checkpointer=saver)
 
     def _invoke_phase(
-        self, phase: Phase, handler: Callable[[RunState], Awaitable[RunState]], state: RunState
+        self,
+        phase: Phase,
+        handler: Callable[[RunState], Awaitable[RunState]],
+        state: RunState,
+        config: RunnableConfig,
     ) -> RunState:
         # SqliteSaver uses LangGraph's sync runner. Async tools and subscribers
         # all stay on the caller's loop, including after a checkpoint resume.
-        future = asyncio.run_coroutine_threadsafe(self._phase(phase, handler, state), self._owner)
+        thread_id = config["configurable"]["thread_id"]
+        future = asyncio.run_coroutine_threadsafe(
+            self._phase(phase, handler, state, thread_id), self._owner
+        )
         return future.result()
 
     async def _phase(
-        self, phase: Phase, handler: Callable[[RunState], Awaitable[RunState]], state: RunState
+        self,
+        phase: Phase,
+        handler: Callable[[RunState], Awaitable[RunState]],
+        state: RunState,
+        thread_id: str,
     ) -> RunState:
-        await self.events.emit(state["task"]["session_id"], phase, "phase.enter")
+        await self.events.emit(thread_id, phase, "phase.enter")
         try:
+            if state["task"].get("session_id") != thread_id:
+                raise ToolDenied("task session differs from the checkpoint thread")
             return await handler(state)
         except ToolDenied as exc:
-            return await self._stop(state, phase, RunStatus.HARD_REJECT, str(exc))
+            return await self._stop(state, phase, RunStatus.HARD_REJECT, str(exc), thread_id)
         except Exception as exc:
             status = (
                 RunStatus.NEEDS_RECONCILIATION
@@ -149,10 +156,15 @@ class Harness:
             return await self._stop(state, phase, status, str(exc) or type(exc).__name__)
 
     async def _stop(
-        self, state: RunState, phase: Phase, status: RunStatus, reason: str
+        self,
+        state: RunState,
+        phase: Phase,
+        status: RunStatus,
+        reason: str,
+        thread_id: str | None = None,
     ) -> RunState:
         name = "security.audit" if status == RunStatus.HARD_REJECT else "run.stopped"
-        await self.events.emit(state["task"]["session_id"], phase, name, reason=reason)
+        await self.events.emit(thread_id or state["task"]["session_id"], phase, name, reason=reason)
         return {
             "status": status.value,
             "reason": reason,
@@ -221,7 +233,7 @@ class Harness:
             "status": RunStatus.AWAITING_APPROVAL.value,
         }
 
-    def _interrupt(self, state: RunState) -> RunState:
+    def _interrupt(self, state: RunState, config: RunnableConfig) -> RunState:
         # LangGraph re-enters this node on resume. Nothing before interrupt writes.
         reply = interrupt(
             {
@@ -243,30 +255,19 @@ class Harness:
                     "approval": None,
                     "status": RunStatus.RUNNING.value,
                 }
+            _approved_plan(current, reply, config["configurable"]["thread_id"])
             token = ApprovalToken.model_validate(reply)
-            _approved_plan(current, token)
             return {"approval": token.model_dump(mode="json"), "status": RunStatus.RUNNING.value}
 
-        return self._invoke_phase(Phase.AWAIT_APPROVAL, decide, state)
+        return self._invoke_phase(Phase.AWAIT_APPROVAL, decide, state, config)
 
     async def _commit(self, state: RunState) -> RunState:
         context = _context(state, Phase.COMMIT_EXECUTION)
-        token = ApprovalToken.model_validate(state["approval"])
-        plan = _approved_plan(state, token)
+        plan = _approved_plan(state, state.get("approval"), context.session_id)
         results: list[JsonValue] = []
-        for index in range(len(plan.steps)):
+        for index, step in enumerate(plan.steps):
             try:
-                # Bind the dispatch tuple to the approved snapshot again before each write.
-                step = _approved_plan(state, token).steps[index]
-                key_parts = (
-                    context.session_id,
-                    token.plan_hash,
-                    str(step.step_index),
-                    step.tool_name,
-                    digest(step.args),
-                )
-                key = hashlib.sha256(":".join(key_parts).encode("utf-8")).hexdigest()
-                value = await self.registry.execute_step(step, context, key)
+                value = await self._commit_step(state, context, index, step)
                 results.append(value)
                 await self.events.emit(
                     context.session_id,
@@ -285,6 +286,22 @@ class Harness:
                 failure["results"] = results
                 return failure
         return {"results": results, "status": RunStatus.RUNNING.value}
+
+    async def _commit_step(
+        self, state: RunState, context: ToolContext, index: int, step: PlanStep
+    ) -> JsonValue:
+        def verify() -> ExecutionPlan:
+            return _approved_plan(state, state.get("approval"), context.session_id)
+
+        identity = bind_step(verify(), state["plan_hash"], index, step)
+
+        async def dispatch() -> JsonValue:
+            bind_step(verify(), identity.plan_hash, index, step)
+            return await self.registry.execute_step(step, context, identity.key)
+
+        return await self.wal.execute(
+            identity, dispatch, self.registry.reconciler(step, context, identity.key)
+        )
 
     async def _verify(self, state: RunState) -> RunState:
         context = _context(state, Phase.VERIFY)
@@ -311,9 +328,11 @@ class Harness:
         snapshot = await asyncio.to_thread(self._graph.get_state, self._config(session_id))
         return cast(RunState, snapshot.values)
 
-    async def _drive(self, session_id: str, update: RunState | Command[Any]) -> RunState:
+    async def _drive(self, session_id: str, update: RunState | Command[Any] | None) -> RunState:
         worker = asyncio.create_task(
-            asyncio.to_thread(self._graph.invoke, update, self._config(session_id))
+            asyncio.to_thread(
+                self._graph.invoke, update, self._config(session_id), durability="sync"
+            )
         )
         try:
             await asyncio.shield(worker)
@@ -342,6 +361,18 @@ class Harness:
                 raise ValueError("session is not waiting for approval")
             return await self._drive(session_id, Command(resume=decision.model_dump(mode="json")))
 
+    async def recover(self, session_id: str) -> RunState:
+        async with self._lock:
+            snapshot = await asyncio.to_thread(self._graph.get_state, self._config(session_id))
+            if not snapshot.next and snapshot.values:
+                return cast(RunState, snapshot.values)
+            if snapshot.next not in (
+                (Phase.COMMIT_EXECUTION.value,),
+                (Phase.VERIFY.value,),
+            ) or not snapshot.values.get("approval"):
+                raise ValueError("no approved checkpoint to recover")
+            return await self._drive(session_id, None)
+
 
 @asynccontextmanager
 async def open_harness(
@@ -351,6 +382,10 @@ async def open_harness(
     *,
     events: EventBus | None = None,
     limits: LoopLimits | None = None,
+    crash_hook: CrashHook | None = None,
 ) -> AsyncIterator[Harness]:
     with SqliteSaver.from_conn_string(str(checkpoint_db)) as saver:
-        yield Harness(saver, model, registry, events or EventBus(), limits or LoopLimits())
+        saver.conn.execute("PRAGMA busy_timeout=10000")
+        saver.conn.execute("PRAGMA synchronous=FULL")
+        wal = WriteAheadLog(checkpoint_db.with_suffix(".executions.db"), hook=crash_hook)
+        yield Harness(saver, model, registry, events or EventBus(), limits or LoopLimits(), wal)

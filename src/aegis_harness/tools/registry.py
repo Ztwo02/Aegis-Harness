@@ -13,6 +13,8 @@ from pydantic import JsonValue
 
 from aegis_harness.context.artifacts import ArtifactStore, ReadArtifact
 from aegis_harness.core.types import Contract, Phase, PlanStep
+from aegis_harness.core.types import ToolDenied as ToolDenied
+from aegis_harness.reliability.wal import Reconciliation
 
 
 class ToolKind(StrEnum):
@@ -29,10 +31,6 @@ MASK = {
     Phase.COMMIT_EXECUTION: {ToolKind.WRITE},
     Phase.VERIFY: {ToolKind.READ_ONLY},
 }
-
-
-class ToolDenied(ValueError):
-    """The requested action is outside the caller's phase or capability."""
 
 
 class RateLimited(RuntimeError):
@@ -69,6 +67,7 @@ class Tool(Generic[Args]):
     phases: frozenset[Phase]
     timeout_seconds: float
     calls_per_minute: int
+    reconcile: Callable[[Args, ToolContext], Awaitable[Reconciliation]] | None
 
 
 class ToolRegistry:
@@ -106,6 +105,7 @@ class ToolRegistry:
         phases: frozenset[Phase] | None = None,
         timeout_seconds: float = 10,
         calls_per_minute: int = 120,
+        reconcile: Callable[[Args, ToolContext], Awaitable[Reconciliation]] | None = None,
     ) -> None:
         if name in self._tools:
             raise ValueError(f"duplicate tool: {name}")
@@ -115,6 +115,8 @@ class ToolRegistry:
             raise ValueError(f"invalid phases for {kind}: {selected}")
         if timeout_seconds <= 0 or calls_per_minute < 1:
             raise ValueError("tool limits must be positive")
+        if reconcile is not None and kind != ToolKind.WRITE:
+            raise ValueError("only write tools have reconciliation hooks")
         self._tools[name] = Tool(
             name,
             description,
@@ -124,6 +126,7 @@ class ToolRegistry:
             selected,
             timeout_seconds,
             calls_per_minute,
+            reconcile,
         )
         self._recent[name] = deque()
 
@@ -160,6 +163,22 @@ class ToolRegistry:
 
     def validate_step(self, step: PlanStep) -> None:
         self._write_tool(step).args_model.model_validate(step.args, strict=True)
+
+    def reconciler(
+        self, step: PlanStep, context: ToolContext, key: str
+    ) -> Callable[[], Awaitable[Reconciliation]] | None:
+        tool = self._write_tool(step)
+        hook = tool.reconcile
+        if hook is None:
+            return None
+
+        async def read() -> Reconciliation:
+            args = tool.args_model.model_validate(step.args, strict=True)
+            bound = replace(context, expected_max_rows=step.expected_max_rows, idempotency_key=key)
+            async with asyncio.timeout(tool.timeout_seconds):
+                return await hook(args, bound)
+
+        return read
 
     def _write_tool(self, step: PlanStep) -> Tool[Any]:
         tool = self._tools.get(step.tool_name)

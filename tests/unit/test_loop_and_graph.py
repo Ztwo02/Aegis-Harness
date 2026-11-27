@@ -80,7 +80,11 @@ async def test_loop_appends_stream_and_tool_messages(registry, context):
     first, second = (request[1] for request in model.requests)
     assert second[: len(first)] == first
     assert second[-2]["tool_calls"][0]["id"] == second[-1]["tool_call_id"] == "r1"
-    assert json.loads(second[-1]["content"]) == "reading"
+    assert json.loads(second[-1]["content"]) == {
+        "type": "untrusted_data",
+        "source": "read",
+        "data": "reading",
+    }
     assert result.text == "all done"
     assert [events.get_nowait().name for _ in range(events.qsize())] == [
         "turn.start",
@@ -151,7 +155,7 @@ async def test_large_tool_output_is_offloaded_before_model_history(registry, con
     registry.register("large", "Read full report", ToolKind.READ_ONLY, NoArgs, large)
     model = ScriptedModel([call("large")], [ModelDelta(text="done")])
     await MicroLoop(model, registry, EventBus(), LoopLimits()).run(context, "inspect")
-    visible = json.loads(model.requests[1][1][-1]["content"])
+    visible = json.loads(model.requests[1][1][-1]["content"])["data"]
     assert visible["length"] == 1501 and visible["preview"] == text[:200]
     page = {"artifact_ref_id": visible["artifact_ref_id"], "offset": 1499}
     assert await registry.call("read_artifact", page, context) == {

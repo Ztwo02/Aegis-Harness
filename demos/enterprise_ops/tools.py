@@ -10,6 +10,7 @@ from typing import TypeVar
 from pydantic import Field, JsonValue, TypeAdapter
 
 from aegis_harness.core.types import Contract, DryRunReceipt, NonEmpty, Phase, canonical_json
+from aegis_harness.reliability.wal import Outcome, Reconciliation
 from aegis_harness.tools.registry import NoArgs, ToolContext, ToolDenied, ToolKind, ToolRegistry
 
 from .seed_db import connect, fingerprint
@@ -147,6 +148,18 @@ class EnterpriseTools:
             )
             return result
 
+    def reconcile(self, fix: InventoryFix, context: ToolContext) -> Reconciliation:
+        with self._database(context) as db:
+            row = db.execute(
+                "SELECT result_json FROM idempotency_ledger WHERE idempotency_key=?",
+                (context.idempotency_key,),
+            ).fetchone()
+            if row is None:
+                return Reconciliation(Outcome.NOT_APPLIED)
+            return Reconciliation(
+                Outcome.APPLIED, TypeAdapter(dict[str, JsonValue]).validate_json(row[0])
+            )
+
     def health(self, args: NoArgs, context: ToolContext) -> JsonValue:
         with self._database(context) as db:
             negative = db.execute("SELECT count(*) FROM inventory WHERE quantity < 0").fetchone()[0]
@@ -159,13 +172,19 @@ class EnterpriseTools:
 
 
 A = TypeVar("A", bound=Contract)
+R = TypeVar("R")
 
 
 def _off_thread(
-    fn: Callable[[A, ToolContext], JsonValue],
-) -> Callable[[A, ToolContext], Awaitable[JsonValue]]:
-    async def call(args: A, context: ToolContext) -> JsonValue:
-        return await asyncio.to_thread(fn, args, context)
+    fn: Callable[[A, ToolContext], R],
+) -> Callable[[A, ToolContext], Awaitable[R]]:
+    async def call(args: A, context: ToolContext) -> R:
+        worker = asyncio.create_task(asyncio.to_thread(fn, args, context))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            await worker
+            raise
 
     return call
 
@@ -203,6 +222,7 @@ def build_registry(database: Path) -> ToolRegistry:
         ToolKind.WRITE,
         InventoryFix,
         _off_thread(ops.commit),
+        reconcile=_off_thread(ops.reconcile),
     )
     registry.register(
         "run_health_check",

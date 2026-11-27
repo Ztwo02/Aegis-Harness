@@ -8,6 +8,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import Field, JsonValue
 
+from aegis_harness.reliability.injection_guard import envelope, inspect_external
 from aegis_harness.tools.registry import ToolContext, ToolRegistry
 
 from .events import EventBus
@@ -174,7 +175,8 @@ class MicroLoop:
                 detector.observe(call)
                 await self.events.emit(session, phase, "tool.start", tool=call.name)
                 result = await self.registry.call(call.name, call.args, context)
-                visible = await self.registry.artifacts.ingest(session, result)
+                inspect_external(call.name, result)
+                visible = envelope(call.name, await self.registry.artifacts.ingest(session, result))
                 observations.append(Observation(call, result, visible))
                 history.append(Message("tool", canonical_json(visible), call_id=call.id))
                 await self.events.emit(session, phase, "tool.end", tool=call.name)

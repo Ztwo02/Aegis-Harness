@@ -16,14 +16,18 @@ from .seed_db import seed_database
 from .tools import build_registry
 
 
-async def run(workdir: Path, session: str, approve: str | None, approver: str) -> int:
+async def run(
+    workdir: Path, session: str, approve: str | None, approver: str, recover: bool = False
+) -> int:
     database = workdir / "enterprise.db"
     checkpoint = workdir / "checkpoints.db"
-    if approve is not None and not (database.is_file() and checkpoint.is_file()):
+    if (approve is not None or recover) and not (database.is_file() and checkpoint.is_file()):
         raise ValueError("no saved demo to approve in this directory")
     await asyncio.to_thread(workdir.mkdir, parents=True, exist_ok=True)
     async with open_harness(checkpoint, InventoryMock(), build_registry(database)) as harness:
-        if approve is not None:
+        if recover:
+            state = await harness.recover(session)
+        elif approve is not None:
             token = ApprovalToken(
                 plan_hash=approve,
                 approver=approver,
@@ -48,11 +52,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workdir", type=Path, default=Path(".aegis-demo"))
     parser.add_argument("--session", default="inventory-demo")
-    parser.add_argument("--approve", metavar="PLAN_HASH", help="approve the displayed plan hash")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--approve", metavar="PLAN_HASH", help="approve the displayed plan hash")
+    action.add_argument(
+        "--recover", action="store_true", help="continue an interrupted approved execution"
+    )
     parser.add_argument("--approver", default=getpass.getuser())
     args = parser.parse_args()
     try:
-        return asyncio.run(run(args.workdir, args.session, args.approve, args.approver))
+        return asyncio.run(
+            run(args.workdir, args.session, args.approve, args.approver, args.recover)
+        )
     except (ValueError, sqlite3.Error) as exc:
         parser.exit(2, f"{exc}\n")
 
