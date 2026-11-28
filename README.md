@@ -68,3 +68,18 @@ uv run pytest
 ~~~
 
 安全门禁包含 30 个权限、计划变更及脏订单备注用例。混沌套件按固定种子打乱四个窗口，共运行 50 轮，分为 10 批。每轮启动独立 worker，硬终止后核验磁盘中间态，再由新进程从真实 LangGraph 检查点恢复。断言同时检查库存、审计行、幂等账本、WAL 结果和实际写工具调用次数。
+
+## Day 3 网关、MCP、SSE 与可观测性
+
+- **流式容错网关**（`src/aegis_harness/reliability/llm_gateway.py`）：默认适配 DeepSeek / OpenAI-Compat 流式接口，包含 Sampling Guard、中英文 N-gram 重复熔断（`StreamGuard`）、CacheBust 退避重试，以及原生 `prompt_cache_hit_tokens` / `TTFT` 埋点。
+- **官方 MCP Stdio 适配器**（`src/aegis_harness/tools/mcp_adapter.py` & `demos/enterprise_ops/mcp_runbook_server.py`）：基于官方 `mcp` Python SDK 挂载本地 Runbook 服务（`search_runbook` / `get_runbook`），统一纳入 `ToolRegistry` 阶段掩码、Pydantic 严格校验、注入防线与 Artifact 外置。
+- **FastAPI SSE + 审批 API 与本地 Trace 瀑布图**（`src/aegis_harness/api/server.py`, `src/aegis_harness/observability/`, `src/aegis_harness/cli.py`）：提供即时首包 SSE 事件流、审批/恢复接口、OTel 语义 JSONL 轨迹与单文件交互式 HTML 瀑布图，以及零重型 SDK 的可选 `LangfuseExporter` 和多阶段 `Dockerfile`。
+
+### 运行 Day 3 验收
+
+~~~sh
+uv sync --locked
+uv run pytest tests/unit/test_gateway.py tests/unit/test_mcp_adapter.py tests/unit/test_api_and_obs.py
+uv run aegis demo --workdir .aegis-demo/day3 --with-mcp
+uv run aegis serve --workdir .aegis-demo/day3 --with-mcp
+~~~
