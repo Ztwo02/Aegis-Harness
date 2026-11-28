@@ -21,7 +21,7 @@ from aegis_harness.reliability.injection_guard import envelope, inspect_external
 from aegis_harness.tools.registry import ToolContext, ToolRegistry
 
 from .events import EventBus
-from .types import Contract, NonEmpty, Phase, canonical_json
+from .types import Contract, NonEmpty, Phase, TokenUsage, canonical_json
 
 
 class ToolCall(Contract):
@@ -30,9 +30,17 @@ class ToolCall(Contract):
     args: dict[str, JsonValue]
 
 
+class StreamNotice(Contract):
+    name: NonEmpty
+    data: dict[str, JsonValue] = Field(default_factory=dict)
+
+
 class ModelDelta(Contract):
     text: str = ""
     call: ToolCall | None = None
+    usage: TokenUsage | None = None
+    notice: StreamNotice | None = None
+    reset: bool = False
 
 
 class StreamingModel(Protocol):
@@ -183,6 +191,19 @@ class MicroLoop:
             async for delta in self.model.stream(phase, messages, deepcopy(schemas)):
                 if monotonic() >= deadline:
                     raise LoopStopped("deadline exceeded")
+                if delta.reset:
+                    parts.clear()
+                    calls.clear()
+                if delta.notice is not None:
+                    await self.events.emit(session, phase, delta.notice.name, **delta.notice.data)
+                if delta.usage is not None:
+                    await self.events.emit(
+                        session,
+                        phase,
+                        "llm.usage",
+                        **delta.usage.model_dump(mode="json"),
+                        cache_hit_rate=round(delta.usage.cache_hit_rate, 4),
+                    )
                 remaining -= tokens(delta.text)
                 if delta.call is not None:
                     remaining -= tokens(canonical_json(delta.call.model_dump()))
@@ -208,15 +229,30 @@ class MicroLoop:
             history.extend(convert_to_llm([Message("assistant", reply, tuple(calls))]))
             for call in calls:
                 detector.observe(call)
-                await self.events.emit(session, phase, "tool.start", tool=call.name)
+                await self.events.emit(session, phase, "tool.start", tool=call.name, call_id=call.id)
+                tool_started = monotonic()
                 result = await self.registry.call(call.name, call.args, context)
                 inspect_external(call.name, result)
-                visible = envelope(call.name, await self.registry.artifacts.ingest(session, result))
+                ingested = await self.registry.artifacts.ingest(session, result)
+                offloaded = (
+                    ingested is not result
+                    and isinstance(ingested, dict)
+                    and "artifact_ref_id" in ingested
+                )
+                visible = envelope(call.name, ingested)
                 observations.append(Observation(call, result, visible))
                 history.extend(
                     convert_to_llm([Message("tool", canonical_json(visible), call_id=call.id)])
                 )
-                await self.events.emit(session, phase, "tool.end", tool=call.name)
+                await self.events.emit(
+                    session,
+                    phase,
+                    "tool.end",
+                    tool=call.name,
+                    call_id=call.id,
+                    duration_ms=round((monotonic() - tool_started) * 1000.0, 2),
+                    offloaded=offloaded,
+                )
                 if call.name == terminal_tool:
                     return LoopResult(reply, observations, history)
         raise LoopStopped("turn budget exhausted")

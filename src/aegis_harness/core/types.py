@@ -105,3 +105,18 @@ class ApprovalToken(Contract):
 
 class RevisionRequest(Contract):
     feedback: Annotated[str, Field(pattern=r"\S")]
+
+
+class TokenUsage(Contract):
+    prompt_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+    prompt_cache_hit_tokens: int = Field(default=0, ge=0)
+    prompt_cache_miss_tokens: int = Field(default=0, ge=0)
+    model: str = ""
+    latency_ms: float | None = Field(default=None, ge=0)
+    ttft_ms: float | None = Field(default=None, ge=0)
+
+    @property
+    def cache_hit_rate(self) -> float:
+        return self.prompt_cache_hit_tokens / self.prompt_tokens if self.prompt_tokens > 0 else 0.0
