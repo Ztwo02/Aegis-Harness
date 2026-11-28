@@ -1,0 +1,47 @@
+name: AegisHarness CI & Eval Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  quality-chaos-eval:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Sync locked dependencies
+        run: uv sync --locked
+
+      - name: Lint with ruff
+        run: uv run ruff check src demos evals tests
+
+      - name: Type-check with mypy (strict)
+        run: uv run mypy
+
+      - name: Run unit tests
+        run: uv run pytest tests/unit
+
+      - name: Run 50-round subprocess SIGKILL chaos suite
+        run: uv run pytest tests/chaos/test_crash_recovery.py
+
+      - name: Run 40-case fault-injection eval gate (fixture mode)
+        run: uv run python -m evals.runner --mode fixture --min-pass-rate 1.0 --report traces/ci-eval-report.md --json-out traces/ci-eval-report.json
+
+      - name: Upload CI eval report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-eval-report
+          path: |
+            traces/ci-eval-report.md
+            traces/ci-eval-report.json

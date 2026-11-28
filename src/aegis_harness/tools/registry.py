@@ -195,7 +195,7 @@ class ToolRegistry:
         while recent and recent[0] <= now - 60:
             recent.popleft()
         if len(recent) >= tool.calls_per_minute:
-            raise RateLimited(tool.name)
+            raise RateLimited(f"rate limit exceeded: {tool.name}")
         recent.append(now)
         async with asyncio.timeout(tool.timeout_seconds):
             return await tool.handler(validated, context)

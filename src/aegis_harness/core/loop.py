@@ -231,7 +231,10 @@ class MicroLoop:
                 detector.observe(call)
                 await self.events.emit(session, phase, "tool.start", tool=call.name, call_id=call.id)
                 tool_started = monotonic()
-                result = await self.registry.call(call.name, call.args, context)
+                try:
+                    result = await self.registry.call(call.name, call.args, context)
+                except TimeoutError as exc:
+                    raise LoopStopped(f"tool timeout: {call.name}") from exc
                 inspect_external(call.name, result)
                 ingested = await self.registry.artifacts.ingest(session, result)
                 offloaded = (

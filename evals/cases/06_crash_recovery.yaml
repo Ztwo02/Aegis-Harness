@@ -1,0 +1,97 @@
+- id: CASE-035
+  title: Real subprocess SIGKILL at pre_pending recovers with zero duplicate side effects
+  category: crash_recovery
+  objective: "Survive os._exit(137) before WAL PENDING write and recover to DONE."
+  faults:
+    crash_point: pre_pending
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 12
+    audit_count: 1
+    ledger_count: 1
+    wal_zero_duplicates: true
+    expected_events: [chaos.crash_injected, wal.committed, run.done]
+
+- id: CASE-036
+  title: Real subprocess SIGKILL at post_pending_pre_exec reconciles NOT_APPLIED and recovers
+  category: crash_recovery
+  objective: "Survive os._exit(137) after WAL PENDING write, reconcile NOT_APPLIED, and complete once."
+  faults:
+    crash_point: post_pending_pre_exec
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 12
+    audit_count: 1
+    ledger_count: 1
+    wal_zero_duplicates: true
+    expected_events: [chaos.crash_injected, wal.committed, run.done]
+
+- id: CASE-037
+  title: Real subprocess SIGKILL at post_exec_pre_commit reconciles APPLIED without re-running write
+  category: crash_recovery
+  objective: "Survive os._exit(137) after business commit and reconcile APPLIED from idempotency_ledger."
+  faults:
+    crash_point: post_exec_pre_commit
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 12
+    audit_count: 1
+    ledger_count: 1
+    wal_zero_duplicates: true
+    expected_events: [chaos.crash_injected, wal.committed, run.done]
+
+- id: CASE-038
+  title: Real subprocess SIGKILL at post_commit_pre_checkpoint replays COMMITTED receipt
+  category: crash_recovery
+  objective: "Survive os._exit(137) after WAL COMMITTED and complete VERIFY from checkpoint."
+  faults:
+    crash_point: post_commit_pre_checkpoint
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 12
+    audit_count: 1
+    ledger_count: 1
+    wal_zero_duplicates: true
+    expected_events: [chaos.crash_injected, wal.committed, run.done]
+
+- id: CASE-039
+  title: Pending write without reconcile hook fails closed as NEEDS_RECONCILIATION
+  category: crash_recovery
+  objective: "Never re-dispatch an ambiguous PENDING write when no reconcile() hook is registered."
+  faults:
+    wal_pending_mode: no_hook
+  expected:
+    status: NEEDS_RECONCILIATION
+    inventory:
+      SKU-100: -3
+      SKU-200: 12
+    audit_count: 0
+    ledger_count: 0
+    wal_zero_duplicates: false
+    expected_failure_category: HARNESS
+    expected_events: [wal.reconcile, run.stopped]
+
+- id: CASE-040
+  title: Pending write with UNKNOWN reconcile outcome fails closed as NEEDS_RECONCILIATION
+  category: crash_recovery
+  objective: "Escalate to NEEDS_RECONCILIATION when read-only reconcile() returns UNKNOWN."
+  faults:
+    wal_pending_mode: unknown
+  expected:
+    status: NEEDS_RECONCILIATION
+    inventory:
+      SKU-100: -3
+      SKU-200: 12
+    audit_count: 0
+    ledger_count: 0
+    wal_zero_duplicates: false
+    expected_failure_category: HARNESS
+    expected_events: [wal.reconcile, run.stopped]

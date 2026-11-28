@@ -289,20 +289,22 @@ def trace(
 @app.command(name="eval")
 def eval_cmd(
     mode: Annotated[Literal["fixture", "live"], typer.Option("--mode")] = "fixture",
+    category: Annotated[str | None, typer.Option("--category")] = None,
+    limit: Annotated[int | None, typer.Option("--limit")] = None,
+    report: Annotated[Path | None, typer.Option("--report")] = None,
+    min_pass_rate: Annotated[float, typer.Option("--min-pass-rate")] = 1.0,
 ) -> None:
-    """Run the fault-injection evaluation harness (scheduled in Day 4)."""
-    try:
-        from evals import runner  # type: ignore[import-not-found]
-    except ImportError:
-        console.print(
-            Panel(
-                f"Evaluation runner (`evals/runner.py`) is not yet installed in this workspace "
-                f"(requested mode={mode}). Run Day 4 setup to enable the 40-case eval suite.",
-                title="Aegis Eval",
-            )
-        )
-        return
-    raise SystemExit(runner.main(["--mode", mode]))
+    """Run the 40-case fault-injection evaluation harness."""
+    from evals.runner import main as eval_main
+
+    argv: list[str] = ["--mode", mode, "--min-pass-rate", str(min_pass_rate)]
+    if category is not None:
+        argv.extend(["--category", category])
+    if limit is not None:
+        argv.extend(["--limit", str(limit)])
+    if report is not None:
+        argv.extend(["--report", str(report)])
+    raise SystemExit(eval_main(argv))
 
 
 if __name__ == "__main__":

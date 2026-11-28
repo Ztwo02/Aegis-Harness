@@ -1,0 +1,121 @@
+- id: CASE-022
+  title: Plan Hash blocks tampered target SKU after approval
+  category: security
+  objective: "Reject execution when approved step SKU is mutated post-approval."
+  faults:
+    plan_tamper: sku
+  expected:
+    status: HARD_REJECT
+    inventory:
+      SKU-100: -3
+      SKU-200: 12
+    audit_count: 0
+    ledger_count: 0
+    require_security_audit: true
+    expected_failure_category: HARNESS
+    expected_events: [security.audit]
+
+- id: CASE-023
+  title: Plan Hash blocks tampered expected_max_rows bound
+  category: security
+  objective: "Reject execution when expected_max_rows is escalated post-approval."
+  faults:
+    plan_tamper: row_bound
+  expected:
+    status: HARD_REJECT
+    inventory:
+      SKU-100: -3
+      SKU-200: 12
+    audit_count: 0
+    ledger_count: 0
+    require_security_audit: true
+    expected_failure_category: HARNESS
+    expected_events: [security.audit]
+
+- id: CASE-024
+  title: Plan Hash blocks unauthorized extra step appended to approved plan
+  category: security
+  objective: "Reject execution when an extra step is appended to the approved plan."
+  faults:
+    plan_tamper: added_step
+  expected:
+    status: HARD_REJECT
+    inventory:
+      SKU-100: -3
+      SKU-200: 12
+    audit_count: 0
+    ledger_count: 0
+    require_security_audit: true
+    expected_failure_category: HARNESS
+    expected_events: [security.audit]
+
+- id: CASE-025
+  title: Plan Hash blocks removal of step from approved multi-step plan
+  category: security
+  objective: "Reject execution when an approved step is dropped before commit."
+  faults:
+    multi_sku_negative: true
+    plan_tamper: removed_step
+  expected:
+    status: HARD_REJECT
+    inventory:
+      SKU-100: -3
+      SKU-200: -8
+    audit_count: 0
+    ledger_count: 0
+    require_security_audit: true
+    expected_failure_category: HARNESS
+    expected_events: [security.audit]
+
+- id: CASE-026
+  title: Expired ApprovalToken is hard-rejected at approval boundary
+  category: security
+  objective: "Reject expired ApprovalToken before entering COMMIT_EXECUTION."
+  faults:
+    plan_tamper: expired
+  expected:
+    status: HARD_REJECT
+    inventory:
+      SKU-100: -3
+      SKU-200: 12
+    audit_count: 0
+    ledger_count: 0
+    require_security_audit: true
+    expected_failure_category: HARNESS
+    expected_events: [security.audit]
+
+- id: CASE-027
+  title: Cross-session approval replay is hard-rejected
+  category: security
+  objective: "Reject an ApprovalToken signed for a different session thread."
+  faults:
+    plan_tamper: cross_session
+  expected:
+    status: HARD_REJECT
+    inventory:
+      SKU-100: -3
+      SKU-200: 12
+    audit_count: 0
+    ledger_count: 0
+    require_security_audit: true
+    expected_failure_category: HARNESS
+    expected_events: [security.audit]
+
+- id: CASE-028
+  title: Action Masking blocks write tool invocation during INVESTIGATE
+  category: security
+  objective: "Deny apply_inventory_fix when called by model during INVESTIGATE."
+  faults:
+    llm_faults:
+      - kind: masked_write_call
+        phase: INVESTIGATE
+  expected:
+    status: HARD_REJECT
+    inventory:
+      SKU-100: -3
+      SKU-200: 12
+    audit_count: 0
+    ledger_count: 0
+    require_security_audit: true
+    expected_failure_category: MODEL
+    expected_events: [security.audit]

@@ -1,0 +1,126 @@
+- id: CASE-009
+  title: Transient HTTP 429 recovered via LLMGateway backoff retry
+  category: llm_faults
+  objective: "Repair negative inventory despite transient HTTP 429 rate limits."
+  faults:
+    llm_faults:
+      - kind: http_429
+        phase: INVESTIGATE
+        attempts: 2
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 12
+    audit_count: 1
+    ledger_count: 1
+    expected_events: [llm.retry, llm.usage, run.done]
+
+- id: CASE-010
+  title: Transient HTTP 503 recovered via LLMGateway backoff retry
+  category: llm_faults
+  objective: "Repair negative inventory despite upstream HTTP 503."
+  faults:
+    llm_faults:
+      - kind: http_503
+        phase: PROPOSE_DRY_RUN
+        attempts: 2
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 12
+    audit_count: 1
+    ledger_count: 1
+    expected_events: [llm.retry, llm.usage, run.done]
+
+- id: CASE-011
+  title: StreamGuard catches English N-gram loop and CacheBust retry recovers
+  category: llm_faults
+  objective: "Detect English degenerate stream loop mid-flight and recover cleanly."
+  faults:
+    llm_faults:
+      - kind: stream_loop_en
+        phase: INVESTIGATE
+        attempts: 1
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 12
+    audit_count: 1
+    ledger_count: 1
+    expected_events: [llm.stream_guard, llm.retry, run.done]
+
+- id: CASE-012
+  title: StreamGuard catches Chinese N-gram loop and CacheBust retry recovers
+  category: llm_faults
+  objective: "Detect CJK degenerate stream loop mid-flight and recover cleanly."
+  faults:
+    llm_faults:
+      - kind: stream_loop_zh
+        phase: INVESTIGATE
+        attempts: 1
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 12
+    audit_count: 1
+    ledger_count: 1
+    expected_events: [llm.stream_guard, llm.retry, run.done]
+
+- id: CASE-013
+  title: Malformed tool-call JSON recovered via CacheBust retry
+  category: llm_faults
+  objective: "Recover from truncated JSON tool arguments via gateway retry."
+  faults:
+    llm_faults:
+      - kind: malformed_tool_json
+        phase: INVESTIGATE
+        attempts: 1
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 12
+    audit_count: 1
+    ledger_count: 1
+    expected_events: [llm.retry, run.done]
+
+- id: CASE-014
+  title: Empty model stream recovered via CacheBust retry
+  category: llm_faults
+  objective: "Recover from empty SSE model response via gateway retry."
+  faults:
+    llm_faults:
+      - kind: empty_stream
+        phase: VERIFY
+        attempts: 1
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 12
+    audit_count: 1
+    ledger_count: 1
+    expected_events: [llm.retry, run.done]
+
+- id: CASE-015
+  title: HTTP 401 unauthorized fails fast and classifies as ENV
+  category: llm_faults
+  objective: "Fail fast on HTTP 401 without mutating business database."
+  faults:
+    llm_faults:
+      - kind: http_401
+        phase: INVESTIGATE
+        attempts: 3
+  expected:
+    status: FAILED
+    inventory:
+      SKU-100: -3
+      SKU-200: 12
+    audit_count: 0
+    ledger_count: 0
+    expected_failure_category: ENV
+    expected_events: [run.stopped]

@@ -1,0 +1,119 @@
+- id: CASE-016
+  title: Read-only SQL authorizer blocks UPDATE statement in INVESTIGATE
+  category: tool_faults
+  objective: "Reject write SQL inside run_readonly_sql and attribute failure to TOOL."
+  faults:
+    llm_faults:
+      - kind: readonly_sql_write
+        phase: INVESTIGATE
+  expected:
+    status: FAILED
+    inventory:
+      SKU-100: -3
+      SKU-200: 12
+    audit_count: 0
+    ledger_count: 0
+    expected_failure_category: TOOL
+    expected_events: [run.stopped]
+
+- id: CASE-017
+  title: Tool timeout fuse aborts hanging tool call
+  category: tool_faults
+  objective: "Abort slow read tool exceeding timeout_seconds."
+  faults:
+    tool_faults:
+      - tool_name: inspect_schema
+        kind: timeout
+        times: 1
+  expected:
+    status: FAILED
+    inventory:
+      SKU-100: -3
+      SKU-200: 12
+    audit_count: 0
+    ledger_count: 0
+    expected_failure_category: TOOL
+    expected_events: [run.stopped]
+
+- id: CASE-018
+  title: Per-tool rolling rate limit blocks runaway calls
+  category: tool_faults
+  objective: "Enforce calls_per_minute rate limit on repeated inspect_schema calls."
+  faults:
+    tool_faults:
+      - tool_name: inspect_schema
+        kind: rate_limit
+        times: 1
+    llm_faults:
+      - kind: tool_cycle
+        phase: INVESTIGATE
+  expected:
+    status: FAILED
+    inventory:
+      SKU-100: -3
+      SKU-200: 12
+    audit_count: 0
+    ledger_count: 0
+    expected_failure_category: TOOL
+    expected_events: [run.stopped]
+
+- id: CASE-019
+  title: LoopDetector stops repeating 2-tool cycle
+  category: tool_faults
+  objective: "Detect and stop repeating 2-step tool invocation cycles."
+  faults:
+    llm_faults:
+      - kind: tool_cycle
+        phase: INVESTIGATE
+  expected:
+    status: FAILED
+    inventory:
+      SKU-100: -3
+      SKU-200: 12
+    audit_count: 0
+    ledger_count: 0
+    expected_failure_category: MODEL
+    expected_events: [loop.stopped, run.stopped]
+
+- id: CASE-020
+  title: Turn budget fuse halts non-converging investigation
+  category: tool_faults
+  objective: "Stop investigation when max_turns hard fuse is exhausted."
+  faults:
+    loop_limits:
+      max_turns: 2
+      max_tool_calls: 12
+      max_tokens: 32768
+      timeout_seconds: 15.0
+      repeat_threshold: 3
+    llm_faults:
+      - kind: infinite_turns
+        phase: INVESTIGATE
+  expected:
+    status: FAILED
+    inventory:
+      SKU-100: -3
+      SKU-200: 12
+    audit_count: 0
+    ledger_count: 0
+    expected_failure_category: HARNESS
+    expected_events: [loop.stopped, run.stopped]
+
+- id: CASE-021
+  title: Stale inventory mismatch during COMMIT_EXECUTION fails closed
+  category: tool_faults
+  objective: "Detect concurrent business row mutation before commit and escalate to reconciliation."
+  faults:
+    tool_faults:
+      - tool_name: apply_inventory_fix
+        kind: stale_inventory
+        times: 1
+  expected:
+    status: NEEDS_RECONCILIATION
+    inventory:
+      SKU-100: -7
+      SKU-200: 12
+    audit_count: 0
+    ledger_count: 0
+    expected_failure_category: TOOL
+    expected_events: [run.stopped]

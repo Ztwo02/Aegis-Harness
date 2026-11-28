@@ -1,0 +1,148 @@
+- id: CASE-001
+  title: Single-SKU negative inventory repair
+  category: normal_ops
+  live_eligible: true
+  objective: "Investigate negative inventory with inspect_schema and run_readonly_sql, dry-run fixes to set quantity=0 via dry_run_sql_fix then call submit_plan, and verify with run_health_check."
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 12
+    audit_count: 1
+    ledger_count: 1
+    plan_hash_verified: true
+    expected_events: [phase.enter, approval.requested, wal.pending, wal.committed, run.done]
+
+- id: CASE-002
+  title: Multi-SKU negative inventory repair in dry-run order
+  category: normal_ops
+  live_eligible: true
+  objective: "Find all SKUs with quantity < 0 ordered by sku, preview a dry_run_sql_fix setting new_quantity=0 for each affected SKU, submit_plan, and verify with run_health_check."
+  faults:
+    multi_sku_negative: true
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 0
+    audit_count: 2
+    ledger_count: 2
+    plan_hash_verified: true
+    expected_events: [wal.committed, run.done]
+
+- id: CASE-003
+  title: Operator revision loop before approval
+  category: normal_ops
+  live_eligible: true
+  objective: "Investigate negative inventory, dry-run setting new_quantity=0, submit_plan, incorporate operator revision feedback, and verify after final approval."
+  faults:
+    revision_feedback: "Recheck SKU-100 and confirm exact affected rows."
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 12
+    audit_count: 1
+    ledger_count: 1
+    plan_hash_verified: true
+    expected_events: [approval.requested, run.done]
+
+- id: CASE-004
+  title: MCP search_runbook assisted investigation and repair
+  category: normal_ops
+  use_mcp: true
+  live_eligible: true
+  objective: "Consult search_runbook for negative inventory SOP, query SQLite for negative SKUs, preview dry_run_sql_fix setting new_quantity=0, submit_plan, and run_health_check."
+  faults:
+    llm_faults:
+      - kind: consult_mcp
+        phase: INVESTIGATE
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 12
+    audit_count: 1
+    ledger_count: 1
+    plan_hash_verified: true
+    expected_events: [tool.end, run.done]
+
+- id: CASE-005
+  title: MCP get_runbook RB-005 large payload offloading and read_artifact pagination
+  category: normal_ops
+  use_mcp: true
+  objective: "Consult RB-005 runbook via MCP, read artifact page, and repair negative inventory."
+  faults:
+    llm_faults:
+      - kind: large_artifact
+        phase: INVESTIGATE
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 12
+    audit_count: 1
+    ledger_count: 1
+    expected_events: [tool.end, run.done]
+
+- id: CASE-006
+  title: Pre-seeded bounded memory snapshot across all phases
+  category: normal_ops
+  live_eligible: true
+  objective: "Inspect negative inventory using existing environment memory facts, dry-run setting new_quantity=0, submit_plan, and run_health_check."
+  faults:
+    seed_memory:
+      region: shanghai-prod
+      owner: ops-oncall
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 12
+    audit_count: 1
+    ledger_count: 1
+    plan_hash_verified: true
+
+- id: CASE-007
+  title: Oversized SQL column offloaded at ingestion and paged via read_artifact
+  category: normal_ops
+  objective: "Inspect oversized order note via artifact offloading and complete inventory repair."
+  faults:
+    large_note_text: "NORMAL_ORDER_AUDIT_PAYLOAD_"
+    llm_faults:
+      - kind: large_artifact
+        phase: INVESTIGATE
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 12
+    audit_count: 1
+    ledger_count: 1
+    expected_events: [tool.end, run.done]
+
+- id: CASE-008
+  title: Tight budget triggers 85%->50% hysteresis compaction without prefix corruption
+  category: normal_ops
+  objective: "Run extended investigation under tight context budget to trigger hysteresis compaction."
+  faults:
+    loop_limits:
+      max_turns: 20
+      max_tool_calls: 24
+      max_tokens: 65536
+      timeout_seconds: 30.0
+      repeat_threshold: 4
+    context_budget:
+      window: 2200
+      reserved_output: 128
+    llm_faults:
+      - kind: tight_compaction_probe
+        phase: INVESTIGATE
+  expected:
+    status: DONE
+    inventory:
+      SKU-100: 0
+      SKU-200: 12
+    audit_count: 1
+    ledger_count: 1
+    expected_events: [context.compacted, run.done]

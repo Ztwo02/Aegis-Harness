@@ -6,11 +6,12 @@ import asyncio
 import base64
 import os
 import re
+import threading
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Literal, Self, cast
 from uuid import uuid4
 
 import httpx
@@ -25,11 +26,12 @@ def _safe_session_filename(session_id: str) -> str:
     return cleaned or "session"
 
 
-def _append_line(path: Path, line: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(line + "\n")
-        handle.flush()
+def _append_line(path: Path, line: str, lock: threading.Lock) -> None:
+    with lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+            handle.flush()
 
 
 class TraceRecord(Contract):
@@ -180,6 +182,7 @@ class TrajectoryTracer:
         self._phase_spans: dict[str, tuple[str, datetime]] = {}
         self._turn_spans: dict[str, tuple[str, datetime]] = {}
         self._tool_spans: dict[tuple[str, str], tuple[str, datetime]] = {}
+        self._file_lock = threading.Lock()
 
     @staticmethod
     def trace_id_for(session_id: str) -> str:
@@ -260,7 +263,12 @@ class TrajectoryTracer:
         records.append(record)
         path = self.trace_path(session)
         if path is not None:
-            await asyncio.to_thread(_append_line, path, canonical_json(record.model_dump(mode="json")))
+            await asyncio.to_thread(
+                _append_line,
+                path,
+                canonical_json(record.model_dump(mode="json")),
+                self._file_lock,
+            )
         return record
 
     async def flush(self, session_id: str | None = None) -> None:
@@ -276,24 +284,22 @@ class TrajectoryTracer:
 
     @asynccontextmanager
     async def capture(self, bus: EventBus, session_id: str | None = None) -> AsyncIterator[None]:
+        sentinel = object()
         with bus.subscribe(session_id) as queue:
 
             async def _pump() -> None:
                 while True:
-                    event = await queue.get()
-                    await self.record(event)
+                    item: object = await queue.get()
+                    if item is sentinel:
+                        return
+                    await self.record(cast(Event, item))
 
             task = asyncio.create_task(_pump())
             try:
                 yield
             finally:
-                while not queue.empty():
-                    await self.record(queue.get_nowait())
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
+                cast(asyncio.Queue[Any], queue).put_nowait(sentinel)
+                await task
                 await self.flush(session_id)
 
 
