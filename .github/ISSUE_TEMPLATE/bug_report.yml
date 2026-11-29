@@ -1,0 +1,35 @@
+name: Bug report
+description: Report reproducible behavior that differs from expected behavior.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use the [private security form](https://github.com/Ztwo02/Aegis-Harness/security/advisories/new) for security vulnerabilities. Remove credentials and business data from any logs or traces.
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Git commit, OS, Python and uv versions, and mock or live model mode.
+      placeholder: "main@abcdef0, Windows 11, Python 3.11, uv, mock"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include commands and fixture or scenario names. Use synthetic data.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: Include the final status and whether a business write was expected.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant redacted output
+      render: text
