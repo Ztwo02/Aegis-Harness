@@ -42,7 +42,6 @@ from demos.enterprise_ops.scenarios import prepare_scenario
 from demos.enterprise_ops.tools import build_registry
 
 _TERMINAL_EVENTS = frozenset({"run.done", "run.stopped", "security.audit"})
-_PAUSE_OR_TERMINAL_EVENTS = _TERMINAL_EVENTS | frozenset({"approval.requested"})
 
 
 class CreateSessionRequest(Contract):
@@ -292,11 +291,7 @@ class SessionRuntime:
             task = self._tasks.get(session_id)
             if not follow:
                 return
-            if (
-                until_pause
-                and last_emitted_name in _PAUSE_OR_TERMINAL_EVENTS
-                and (task is None or task.done())
-            ):
+            if until_pause and last_emitted_name == "approval.requested":
                 return
             if last_emitted_name in _TERMINAL_EVENTS and (task is None or task.done()):
                 return

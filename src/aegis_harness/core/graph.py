@@ -244,9 +244,6 @@ class Harness:
             steps=steps,
             dry_run_summary_hash=digest(summaries),
         )
-        await self.events.emit(
-            context.session_id, Phase.AWAIT_APPROVAL, "approval.requested", plan_hash=plan.plan_hash
-        )
         return {
             "plan": plan.model_dump(mode="json"),
             "history": result.history,
@@ -370,7 +367,13 @@ class Harness:
             # checkpointer and session lock alive until the next durable boundary.
             await worker
             raise
-        return await self.state(session_id)
+        state = await self.state(session_id)
+        if state.get("status") == RunStatus.AWAITING_APPROVAL:
+            # Clients can fetch the plan as soon as they receive the event.
+            await self.events.emit(
+                session_id, Phase.AWAIT_APPROVAL, "approval.requested", plan_hash=state["plan_hash"]
+            )
+        return state
 
     async def start(self, task: TaskSpec) -> RunState:
         async with self._lock, self.wal.session_guard(task.session_id):
