@@ -13,6 +13,7 @@ let activeId = "";
 let state;
 let records = [];
 let busy = false;
+let pendingHash = null;
 
 function show(title, ...contents) {
   byId("panel-title").textContent = title;
@@ -221,6 +222,11 @@ async function run(message, operation) {
     byId("workspace").setAttribute("aria-busy", "false");
     document.querySelectorAll(".toolbar button, #workspace button, #workspace input")
       .forEach(node => { node.disabled = false; });
+    if (pendingHash !== null) {
+      const next = pendingHash;
+      pendingHash = null;
+      openSession(next);
+    }
   }
 }
 
@@ -234,6 +240,7 @@ function selectSession(id) {
 
 function prepare() {
   phases(1);
+  byId("title").textContent = "负库存修复";
   byId("work-title").textContent = "变更计划";
   byId("summary").textContent = "正在读取本地任务…";
   for (const id of ["plan", "trace", "ledger"]) byId(id).hidden = true;
@@ -393,7 +400,19 @@ byId("trace").onclick = () => showTrace();
 byId("ledger").onclick = showEvidence;
 byId("retry").onclick = () => load(activeId);
 
-const current = location.hash.slice(1);
-// The bare URL starts a fresh exercise. Refreshing a session keeps its checkpoint.
-if (validId(current)) load(current);
-else create("negative_inventory");
+// A pasted task URL can change just the fragment, without a document reload.
+// Keep an in-flight decision bound to its original session until it finishes.
+function openSession(id) {
+  if (busy) {
+    pendingHash = id;
+  } else if (validId(id)) {
+    load(id);
+  } else if (!id || !activeId) {
+    create("negative_inventory");
+  } else {
+    history.replaceState(null, "", "#" + activeId);
+  }
+}
+
+window.addEventListener("hashchange", () => openSession(location.hash.slice(1)));
+openSession(location.hash.slice(1));

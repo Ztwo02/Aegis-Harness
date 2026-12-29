@@ -23,7 +23,7 @@ The included application runs on a seeded demo database. The FastAPI service is 
 
 ## Quick start
 
-The default demo uses a mock model and local SQLite. An API key and Docker are optional. Run these commands from the repository root. Install Git and [uv](https://docs.astral.sh/uv/getting-started/installation/) first.
+The default demo uses a mock model and local SQLite. An API key and Docker are optional. Install Git and [uv](https://docs.astral.sh/uv/getting-started/installation/) first. Keep the source checkout when running the console. Its inventory tools live in [`demos/enterprise_ops/`](demos/enterprise_ops/) and are not bundled in the wheel.
 
 ```sh
 git clone https://github.com/Ztwo02/Aegis-Harness.git

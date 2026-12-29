@@ -23,7 +23,7 @@
 
 ## 快速开始
 
-默认使用模拟模型和本地 SQLite，无需 API Key。先安装 Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)，以下命令从仓库根目录运行。
+默认使用模拟模型和本地 SQLite，无需 API Key。请先安装 Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。控制台依赖源码中的[库存工具](demos/enterprise_ops/)，单独的 wheel 包不包含这些工具，请保留完整仓库。
 
 ```sh
 git clone https://github.com/Ztwo02/Aegis-Harness.git
