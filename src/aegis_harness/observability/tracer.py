@@ -96,10 +96,13 @@ class LangfuseExporter:
     ) -> None:
         self.config = config or LangfuseConfig.from_env()
         self._owns_client = client is None
-        self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(10.0), transport=transport)
+        self._client = client
+        # Offline demos should not require an HTTP client or proxy configuration.
+        if self.config.enabled and client is None:
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(10.0), transport=transport)
 
     async def aclose(self) -> None:
-        if self._owns_client:
+        if self._owns_client and self._client is not None:
             await self._client.aclose()
 
     def _auth_header(self) -> str:
@@ -156,7 +159,7 @@ class LangfuseExporter:
         return batch
 
     async def export(self, records: Sequence[TraceRecord]) -> bool:
-        if not self.config.enabled or not records:
+        if not self.config.enabled or not records or self._client is None:
             return False
         url = f"{self.config.host.rstrip('/')}/api/public/ingestion"
         headers = {"Authorization": self._auth_header(), "Content-Type": "application/json"}
@@ -346,6 +349,8 @@ def summarize_trace(records: Sequence[TraceRecord]) -> TraceSummary:
             status = "HARD_REJECT"
         elif rec.name == "approval.requested":
             status = "AWAITING_APPROVAL"
+        elif rec.name == "demo.interrupted":
+            status = "INTERRUPTED"
         elif rec.name == "run.done":
             status = "DONE"
         elif rec.name == "run.stopped":

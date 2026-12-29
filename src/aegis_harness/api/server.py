@@ -11,9 +11,11 @@ from typing import Annotated, Any, Literal, Self
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import Field, model_validator
 
+from aegis_harness.api.sandbox import ConsoleRequest, InterruptAt, Sandbox
 from aegis_harness.core.events import Event, EventBus
 from aegis_harness.core.graph import Harness, RunState, open_harness
 from aegis_harness.core.loop import StreamingModel
@@ -41,7 +43,7 @@ from demos.enterprise_ops.mock_model import InventoryMock
 from demos.enterprise_ops.scenarios import prepare_scenario
 from demos.enterprise_ops.tools import build_registry
 
-_TERMINAL_EVENTS = frozenset({"run.done", "run.stopped", "security.audit"})
+_TERMINAL_EVENTS = frozenset({"run.done", "run.stopped", "security.audit", "demo.interrupted"})
 
 
 class CreateSessionRequest(Contract):
@@ -56,10 +58,16 @@ class ApproveRequest(Contract):
     ttl_seconds: int = Field(default=600, ge=10, le=86400)
     feedback: str | None = Field(default=None, pattern=r"\S")
 
+    interrupt_at: InterruptAt | None = Field(
+        default=None, description="Optional WAL boundary for an isolated /console/sessions run"
+    )
+
     @model_validator(mode="after")
     def require_decision(self) -> Self:
         if (self.plan_hash is None) == (self.feedback is None):
             raise ValueError("provide exactly one of plan_hash or feedback")
+        if self.feedback is not None and self.interrupt_at is not None:
+            raise ValueError("interruption requires approval")
         return self
 
 
@@ -119,6 +127,7 @@ class SessionRuntime:
         self._subscribers: dict[str, set[asyncio.Queue[tuple[int, Event]]]] = {}
         self._tasks: dict[str, asyncio.Task[RunState]] = {}
         self._pump_task: asyncio.Task[None] | None = None
+        self._busy: set[str] = set()
 
     async def __aenter__(self) -> Self:
         await asyncio.to_thread(self.workdir.mkdir, parents=True, exist_ok=True)
@@ -183,6 +192,8 @@ class SessionRuntime:
     async def create_session(self, req: CreateSessionRequest) -> dict[str, Any]:
         harness = self._require_harness()
         session_id = req.session_id or f"session-{uuid4().hex[:8]}"
+        if Sandbox.matches(session_id):
+            raise HTTPException(status_code=409, detail="reserved console session ID")
         active = self._tasks.get(session_id)
         if active is not None and not active.done():
             raise HTTPException(status_code=409, detail="session is already running")
@@ -199,8 +210,15 @@ class SessionRuntime:
             objective=req.objective or default_objective,
             target_db_fingerprint=fp,
         )
+        return self._schedule(session_id, asyncio.create_task(harness.start(task)))
+
+    async def create_demo(self, req: ConsoleRequest) -> dict[str, Any]:
+        demo, task = await Sandbox.create(self.workdir, req)
+        return self._schedule(demo.session_id, asyncio.create_task(demo.start(self.bus, task)))
+
+    def _schedule(self, session_id: str, task: asyncio.Task[RunState]) -> dict[str, Any]:
         self._buffers.setdefault(session_id, [])
-        self._tasks[session_id] = asyncio.create_task(harness.start(task))
+        self._tasks[session_id] = task
         return {
             "session_id": session_id,
             "status": RunStatus.RUNNING.value,
@@ -209,28 +227,58 @@ class SessionRuntime:
             "trace_url": f"/sessions/{session_id}/trace",
         }
 
-    async def get_session(self, session_id: str) -> dict[str, Any]:
-        harness = self._require_harness()
-        task = self._tasks.get(session_id)
-        state = await harness.state(session_id)
-        if not state:
-            if task is not None and not task.done():
-                return {"session_id": session_id, "status": RunStatus.RUNNING.value}
+    @asynccontextmanager
+    async def _session(
+        self, session_id: str, interrupt_at: InterruptAt | None = None
+    ) -> AsyncIterator[tuple[Harness, Sandbox | None]]:
+        if not Sandbox.matches(session_id):
+            if interrupt_at is not None:
+                raise HTTPException(status_code=400, detail="only console runs can be interrupted")
+            yield self._require_harness(), None
+            return
+        demo = Sandbox(self.workdir, session_id)
+        if not await asyncio.to_thread(demo.checkpoint.is_file):
             raise HTTPException(status_code=404, detail="session not found")
-        return _sanitize_state(session_id, state)
+        async with demo.open(self.bus, interrupt_at) as harness:
+            yield harness, demo
+
+    async def _response(
+        self, session_id: str, state: RunState, demo: Sandbox | None
+    ) -> dict[str, Any]:
+        if not state:
+            raise HTTPException(status_code=404, detail="session not found")
+        result = _sanitize_state(session_id, state)
+        if demo:
+            result["evidence"] = await asyncio.to_thread(demo.evidence)
+            # The persisted graph remains RUNNING at an approved checkpoint.
+            # Expose its resumable state only when no request is driving it.
+            if state.get("status") == RunStatus.RUNNING and state.get("approval"):
+                result["status"] = "INTERRUPTED"
+        return result
+
+    async def get_session(self, session_id: str) -> dict[str, Any]:
+        task = self._tasks.get(session_id)
+        if session_id in self._busy:
+            return {"session_id": session_id, "status": RunStatus.RUNNING.value}
+        if task is not None and not task.done():
+            events = self._buffers[session_id]
+            if not events or events[-1][1].name != "approval.requested":
+                return {"session_id": session_id, "status": RunStatus.RUNNING.value}
+            # The checkpoint is ready when the SSE notification reaches the client.
+            await asyncio.shield(task)
+        if task is not None and task.exception() is not None:
+            raise HTTPException(status_code=500, detail="session failed to start")
+        async with self._session(session_id) as (harness, demo):
+            state = await harness.state(session_id)
+            return await self._response(session_id, state, demo)
 
     async def session_exists(self, session_id: str) -> bool:
         if session_id in self._buffers or session_id in self._tasks:
             return True
-        return bool(await self._require_harness().state(session_id))
+        async with self._session(session_id) as (harness, _):
+            return bool(await harness.state(session_id))
 
     async def decide(self, session_id: str, req: ApproveRequest) -> dict[str, Any]:
-        harness = self._require_harness()
-        task = self._tasks.get(session_id)
-        if task is not None and not task.done():
-            await task
-        if not await harness.state(session_id):
-            raise HTTPException(status_code=404, detail="session not found")
         decision: ApprovalToken | RevisionRequest
         if req.feedback is not None:
             decision = RevisionRequest(feedback=req.feedback)
@@ -241,35 +289,54 @@ class SessionRuntime:
                 approver=req.approver,
                 expires_at=datetime.now(UTC) + timedelta(seconds=req.ttl_seconds),
             )
-        try:
-            state = await harness.resume(session_id, decision)
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        await asyncio.sleep(0)
-        await self.tracer.flush(session_id)
-        return _sanitize_state(session_id, state)
+        return await self._advance(session_id, decision, req.interrupt_at)
 
     async def recover(self, session_id: str) -> dict[str, Any]:
-        harness = self._require_harness()
-        if not await harness.state(session_id):
-            raise HTTPException(status_code=404, detail="session not found")
+        return await self._advance(session_id, None)
+
+    async def _advance(
+        self,
+        session_id: str,
+        decision: ApprovalToken | RevisionRequest | None,
+        interrupt_at: InterruptAt | None = None,
+    ) -> dict[str, Any]:
+        if session_id in self._busy:
+            raise HTTPException(status_code=409, detail="session is already running")
+        self._busy.add(session_id)
         try:
-            state = await harness.recover(session_id)
+            task = self._tasks.get(session_id)
+            if task is not None and not task.done():
+                await asyncio.shield(task)
+            async with self._session(session_id, interrupt_at) as (harness, demo):
+                if not await harness.state(session_id):
+                    raise HTTPException(status_code=404, detail="session not found")
+                if decision is None:
+                    state = await harness.recover(session_id)
+                elif demo and interrupt_at and isinstance(decision, ApprovalToken):
+                    state = await demo.interruptible_resume(harness, decision, interrupt_at)
+                else:
+                    state = await harness.resume(session_id, decision)
+                await asyncio.sleep(0)
+                await self.tracer.flush(session_id)
+                return await self._response(session_id, state, demo)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        await asyncio.sleep(0)
-        await self.tracer.flush(session_id)
-        return _sanitize_state(session_id, state)
+        finally:
+            self._busy.discard(session_id)
 
     async def trace_records(self, session_id: str) -> list[TraceRecord]:
         records = self.tracer.records(session_id)
-        if records:
+        # A resumed console may have earlier spans on disk from a previous process.
+        if records and (not Sandbox.matches(session_id) or session_id in self._tasks):
             return records
         path = self.tracer.trace_path(session_id)
         if path is not None and await asyncio.to_thread(path.is_file):
             loaded = await asyncio.to_thread(load_trace, path)
             if loaded:
-                return loaded
+                known = {r.span_id for r in loaded}
+                return loaded + [r for r in records if r.span_id not in known]
+        if records:
+            return records
         raise HTTPException(status_code=404, detail="trace not found")
 
     async def stream_events(
@@ -333,6 +400,27 @@ def create_app(
             yield
 
     app = FastAPI(title="AegisHarness API", version="0.1.0", lifespan=lifespan)
+
+    assets = Path(__file__).with_name("console")
+    app.mount("/console/assets", StaticFiles(directory=assets), name="console-assets")
+
+    @app.get("/", include_in_schema=False)
+    async def console() -> FileResponse:
+        return FileResponse(
+            assets / "index.html",
+            headers={
+                "Cache-Control": "no-cache",
+                "Content-Security-Policy": (
+                    "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+                ),
+                "Referrer-Policy": "no-referrer",
+            },
+        )
+
+    @app.post("/console/sessions", status_code=202)
+    async def create_demo(req: ConsoleRequest) -> dict[str, Any]:
+        """Start an isolated local inventory exercise using InventoryMock."""
+        return await runtime.create_demo(req)
 
     @app.get("/health")
     async def health() -> dict[str, str]:

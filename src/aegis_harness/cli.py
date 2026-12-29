@@ -251,7 +251,7 @@ def serve(
     model_mode: Annotated[Literal["mock", "deepseek"], typer.Option("--model-mode")] = "mock",
     with_mcp: Annotated[bool, typer.Option("--with-mcp")] = False,
 ) -> None:
-    """Start the FastAPI SSE streaming and approval server."""
+    """Start the web console at /, API documentation at /docs, and SSE streaming."""
     fastapi_app = create_app(workdir, model_mode=model_mode, with_mcp=with_mcp)
     uvicorn.run(fastapi_app, host=host, port=port)
 

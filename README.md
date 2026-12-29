@@ -8,7 +8,7 @@
 
 Aegis Harness lets a model investigate an incident and propose a dry-run plan. A human reviews the exact changes before an executor applies them. The executor records each step and checks whether an interrupted write already took effect before retrying.
 
-[简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [HTTP API](#http-api) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+[简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [Web console](#web-console) · [HTTP API](#http-api) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## Where it fits
 
@@ -32,7 +32,33 @@ uv python install 3.11
 uv sync --locked
 ```
 
-### 1. Investigate and review
+### Web console
+
+```sh
+uv run python -m aegis_harness.cli serve --host 127.0.0.1 --port 8765 --workdir .aegis-demo/console
+```
+
+Open the [local console](http://127.0.0.1:8765/). The Chinese-language UI comes with the API server and needs no frontend build. It investigates `SKU-100`, rolls back a dry run, and waits for approval. Review the proposed change (`−3 → 0`) and plan hash on the left, with the execution trace on the right.
+
+![Aegis Harness showing a pending inventory change alongside tool calls and write receipts](docs/console.png)
+
+**Try interrupting a write.** Select **写入后中断** (interrupt after the write), then **批准并执行** (approve and run). Inventory is already `0` while the WAL entry is still `PENDING`. Choose **从检查点恢复** (resume) and **核对执行证据** (inspect evidence). The WAL changes to `COMMITTED` with exactly one receipt and one audit row.
+
+| Mode | Single-SKU state | What happens next |
+| --- | --- | --- |
+| 正常执行 · normal | Quantity `0`, one receipt | Verify inventory and order foreign keys |
+| 写入前中断 · before write | Quantity `-3`, no receipt | Reconcile as `NOT_APPLIED` and retry |
+| 写入后中断 · after write | Quantity `0`, one receipt | Reconcile as `APPLIED` and record success without repeating the write |
+
+- **退回修改** sends feedback for another investigation. The deterministic `InventoryMock` may propose the same plan. Use **新建任务** to try two SKUs with separate commits.
+- Each run has its own SQLite database and checkpoint. Refresh to resume the current run, or open the root URL for a fresh exercise. **历史任务** lists up to 12 recent runs in the current browser. Reuse the same `--workdir` after a restart.
+- The interruption hook stops one run at a real WAL boundary and leaves the server running. Approval defaults to 10 minutes and is checked again during recovery. Keep this demo on loopback. The approver label provides no authentication.
+
+### Command line
+
+These commands create a separate CLI exercise.
+
+#### 1. Investigate and review
 
 ```sh
 uv run python -m aegis_harness.cli demo --workdir .aegis-demo/first-run --with-mcp
@@ -40,7 +66,7 @@ uv run python -m aegis_harness.cli demo --workdir .aegis-demo/first-run --with-m
 
 Expect `AWAITING_APPROVAL` and a dry-run summary for `SKU-100`. Its quantity would change from `-3` to `0`, affecting one row. Review the summary and copy the displayed `Plan Hash`. The proposed correction remains uncommitted at this point.
 
-### 2. Approve and inspect the result
+#### 2. Approve and inspect the result
 
 Replace `PASTE_PLAN_HASH_HERE` with the full hash from step 1.
 
@@ -69,16 +95,19 @@ Check the returned state after recovery. `NEEDS_RECONCILIATION` calls for an ope
 uv run python -m aegis_harness.cli serve --host 127.0.0.1 --port 8000 --workdir .aegis-demo/api --with-mcp
 ```
 
-Open [Swagger UI](http://127.0.0.1:8000/docs) or call the endpoints directly. Keep this demo service on loopback.
+Open the [console](http://127.0.0.1:8000/) or [Swagger UI](http://127.0.0.1:8000/docs), or call the endpoints directly. Keep this demo service on loopback.
 
 | Step | Request | Result |
 | --- | --- | --- |
 | Check availability | `GET /health` | Returns the service status. |
+| Create a console run | `POST /console/sessions` with `{"scenario":"negative_inventory"}` or `{"scenario":"multi_sku_negative"}` | Returns an isolated `session_id`. Inspect the run and its `evidence` through the same session endpoints below. |
 | Create a run | `POST /sessions` with `{"scenario":"negative_inventory"}` | Returns `202` and a `session_id`. |
 | Watch or inspect the plan | `GET /sessions/{session_id}/events?until_pause=true` or `GET /sessions/{session_id}` | Streams events until approval or termination, or returns the current state, summaries, and plan hash. |
 | Submit a decision | `POST /sessions/{session_id}/approve` with `{"plan_hash":"<hash>","approver":"demo-operator"}` or `{"feedback":"Recheck the evidence"}` | Applies the approved plan or generates a revised one. |
 | Inspect the trace | `GET /sessions/{session_id}/trace?format=html` | Opens the timeline. Omit `format=html` for JSON. |
 | Recover an interrupted approved run | `POST /sessions/{session_id}/recover` | Resumes the saved execution or returns its current terminal state. |
+
+Only runs created through `POST /console/sessions` accept `interrupt_at` on approval. Set it to `post_pending_pre_exec` or `post_exec_pre_commit`. When the response status is `INTERRUPTED`, use the recovery endpoint to continue.
 
 A [Dockerfile](Dockerfile) is included for the demo HTTP service. From the source checkout, build and run it with the repository root on the container's Python import path.
 
@@ -137,6 +166,7 @@ To reproduce the cache comparison with configured API credentials, run `uv run -
 | Path | Contents |
 | --- | --- |
 | [`src/aegis_harness/`](src/aegis_harness/) | Phase graph, execution loop, tool registry, context management, recovery, CLI, API, and tracing |
+| [`src/aegis_harness/api/console/`](src/aegis_harness/api/console/) | Chinese web console for approval, write evidence, and recovery |
 | [`demos/enterprise_ops/`](demos/enterprise_ops/) | Seeded orders and inventory, mock model, demo tools, and local MCP Runbooks |
 | [`evals/`](evals/) | YAML fixtures, fault injector, and result verification |
 | [`tests/`](tests/) | Unit, integration, and subprocess recovery tests |
